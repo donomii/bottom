@@ -78,7 +78,7 @@ func runTrace(ctx context.Context, config TraceConfig) (runErr error) {
 			runErr = nil
 		}
 	}()
-	command := exec.Command(config.Command[0], config.Command[1:]...)
+	command := exec.CommandContext(ctx, config.Command[0], config.Command[1:]...)
 	command.Stdin = os.Stdin
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
@@ -108,6 +108,12 @@ func runTrace(ctx context.Context, config TraceConfig) (runErr error) {
 	var rootFinishedAt time.Time
 	var commandErr error
 	for {
+		if ctx.Err() != nil {
+			if err := recordTraceCancellation(writeEvent, time.Now()); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
 		select {
 		case <-ctx.Done():
 			if err := recordTraceCancellation(writeEvent, time.Now()); err != nil {
@@ -144,6 +150,12 @@ func runTrace(ctx context.Context, config TraceConfig) (runErr error) {
 				return err
 			}
 			if rootFinished && traceFinished(rootFinishedAt, config, observed) {
+				if ctx.Err() != nil {
+					if err := recordTraceCancellation(writeEvent, time.Now()); err != nil {
+						return err
+					}
+					return ctx.Err()
+				}
 				if len(observed) > 0 {
 					now := time.Now()
 					message := fmt.Sprintf("trace tail ended with observed descendant process ids %v still running", sortedProcessIDs(observed))

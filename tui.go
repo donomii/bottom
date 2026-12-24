@@ -148,8 +148,65 @@ func (recorder *TUI) readKeys(reader io.Reader) {
 			recorder.recordInputError(err)
 			return
 		}
+		if key == 0x1b && input.Buffered() > 0 {
+			if next, peekErr := input.Peek(1); peekErr == nil && (next[0] == '[' || next[0] == 'O') {
+				seq, seqErr := readEscapeSequence(input)
+				if seqErr != nil {
+					recorder.recordInputError(seqErr)
+					return
+				}
+				recorder.handleEscapeSequence(seq)
+				continue
+			}
+		}
 		recorder.handleKey(key)
 	}
+}
+
+func readEscapeSequence(input *bufio.Reader) (string, error) {
+	prefix, err := input.ReadByte()
+	if err != nil {
+		return "", err
+	}
+	if prefix == 'O' {
+		final, err := input.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		return string([]byte{'O', final}), nil
+	}
+	sequence := []byte{prefix}
+	for len(sequence) < 32 {
+		b, err := input.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		sequence = append(sequence, b)
+		if b >= 0x40 && b <= 0x7e {
+			break
+		}
+		if b < 0x20 || b > 0x3f {
+			break
+		}
+	}
+	return string(sequence), nil
+}
+
+func (recorder *TUI) handleEscapeSequence(sequence string) {
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	if recorder.closed || recorder.searching {
+		return
+	}
+	switch sequence {
+	case "[A", "OA":
+		recorder.moveOlder()
+	case "[B", "OB":
+		recorder.moveNewer()
+	default:
+		return
+	}
+	_ = recorder.writeFrameLocked()
 }
 
 func (recorder *TUI) handleKey(key rune) {
@@ -275,8 +332,10 @@ func (recorder *TUI) readCommands(reader io.Reader) {
 	}
 	if err := scanner.Err(); err != nil {
 		recorder.mutex.Lock()
-		recorder.status = fmt.Sprintf("input error: %v", err)
-		_ = recorder.writeFrameLocked()
+		if !recorder.closed {
+			recorder.status = fmt.Sprintf("input error: %v", err)
+			_ = recorder.writeFrameLocked()
+		}
 		recorder.mutex.Unlock()
 	}
 }
