@@ -26,8 +26,11 @@ func TestTUIPauseSearchDetailsAndCoverage(t *testing.T) {
 	recorder.handleCommand("/coverage lost")
 	recorder.handleCommand("d")
 	frame := recorder.render()
-	if !strings.Contains(frame, "PAUSED") || !strings.Contains(frame, "1 capture gap") || !strings.Contains(frame, `filter "coverage lost"`) || !strings.Contains(frame, "Selected event") {
+	if !strings.Contains(frame, "PAUSED") || !strings.Contains(frame, `filter "coverage lost"`) || !strings.Contains(frame, "coverage lost") || !strings.Contains(frame, "Selected event") {
 		t.Fatalf("expected coverage, search result, and details in frame, received %q", frame)
+	}
+	if strings.Contains(frame, "bottom - live process activity") || strings.Contains(frame, "capture gap") {
+		t.Fatalf("expected frame without redundant title and gap count, received %q", frame)
 	}
 }
 
@@ -37,10 +40,13 @@ func TestTUIStatusLineUsesReadableLabels(t *testing.T) {
 	recorder.backend = BackendPoll
 	recorder.searching = true
 	line := recorder.statusLine()
-	for _, expected := range []string{"LIVE", "poll", "1 event", "search: _"} {
+	for _, expected := range []string{"poll", "1 event", "search: _"} {
 		if !strings.Contains(line, expected) {
 			t.Fatalf("expected status line %q to contain %q", line, expected)
 		}
+	}
+	if strings.Contains(line, "LIVE") {
+		t.Fatalf("expected status line without a live label, received %q", line)
 	}
 	for _, diagnostic := range []string{"backend=", "coverage_gaps=", "paused=", "search=", "scroll=", "columns=", "sort="} {
 		if strings.Contains(line, diagnostic) {
@@ -115,12 +121,134 @@ func TestTUIAdaptsVisibleRowsAndCommandWidth(t *testing.T) {
 	}
 }
 
-func TestTUIControlKeyStopsItsOwnRunContext(t *testing.T) {
+func TestTUIQuitKeysStopImmediatelyFromSearch(t *testing.T) {
+	for _, key := range []rune{'q', 0x03, 0x04} {
+		stops := 0
+		recorder := newTUI(&bytes.Buffer{}, func() { stops++ }, false, true)
+		recorder.searching = true
+		recorder.searchDraft = "worker"
+		recorder.handleKey(key)
+		if stops != 1 || recorder.status != "stopping" {
+			t.Fatalf("expected key %q to stop the TUI immediately, received stops=%d status=%q", key, stops, recorder.status)
+		}
+	}
+}
+
+func TestTUIEscapeCancelsSearchAndQuitsOutsideSearch(t *testing.T) {
 	stops := 0
-	recorder := newTUI(&bytes.Buffer{}, func() { stops++ })
-	recorder.handleKey(0x03)
-	recorder.handleKey(0x04)
+	recorder := newTUI(&bytes.Buffer{}, func() { stops++ }, false, true)
+	recorder.search = "existing"
+	recorder.searching = true
+	recorder.searchDraft = "unfinished"
+	recorder.handleKey(0x1b)
+	if stops != 0 || recorder.searching || recorder.searchDraft != "existing" {
+		t.Fatalf("expected Escape to cancel search without stopping, received stops=%d searching=%t draft=%q", stops, recorder.searching, recorder.searchDraft)
+	}
+	recorder.handleKey(0x1b)
 	if stops != 1 || recorder.status != "stopping" {
-		t.Fatalf("expected one TUI stop request, received stops=%d status=%q", stops, recorder.status)
+		t.Fatalf("expected Escape outside search to stop the TUI, received stops=%d status=%q", stops, recorder.status)
+	}
+}
+
+func TestTUIQuitCommandStopsImmediately(t *testing.T) {
+	stops := 0
+	recorder := newTUI(&bytes.Buffer{}, func() { stops++ }, false, true)
+	recorder.handleCommand("q")
+	if stops != 1 || recorder.status != "stopping" {
+		t.Fatalf("expected q command to stop the TUI immediately, received stops=%d status=%q", stops, recorder.status)
+	}
+}
+
+func TestTUIPPIDColumnFollowsOption(t *testing.T) {
+	event := Event{Kind: EventStart, Time: time.Unix(1, 0), PID: 42, ParentPID: 7, Command: "worker"}
+	withoutPPID := NewTUI(&bytes.Buffer{})
+	if strings.Contains(withoutPPID.columnHeader(), "ppid") || strings.Contains(tuiEventDetail(event, false, true), "parent=") {
+		t.Fatalf("expected TUI parent PID to be hidden without -ppid")
+	}
+	withPPID := newTUI(&bytes.Buffer{}, nil, true, true)
+	if !strings.Contains(withPPID.columnHeader(), "ppid") || !strings.Contains(withPPID.eventLine(event), "42       7") || !strings.Contains(tuiEventDetail(event, true, true), "parent=7") {
+		t.Fatalf("expected TUI parent PID to be visible with -ppid")
+	}
+}
+
+func TestTUIParentExecutableIsShownByDefaultAndCanBeDisabled(t *testing.T) {
+	event := Event{
+		Kind:        EventStart,
+		Time:        time.Unix(1, 0),
+		PID:         42,
+		Command:     "ps",
+		ParentChain: []ProcessSummary{{PID: 7, Exe: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"}},
+	}
+	withParent := NewTUI(&bytes.Buffer{})
+	if !strings.Contains(withParent.columnHeader(), "parent") || !strings.Contains(withParent.eventLine(event), "ChatGPT") || !strings.Contains(tuiEventDetail(event, false, true), `parent_exe="ChatGPT"`) {
+		t.Fatalf("expected TUI parent executable to be visible by default")
+	}
+	withoutParent := newTUI(&bytes.Buffer{}, nil, false, false)
+	if strings.Contains(withoutParent.columnHeader(), "parent") || strings.Contains(withoutParent.eventLine(event), "ChatGPT") || strings.Contains(tuiEventDetail(event, false, false), "parent_exe=") {
+		t.Fatalf("expected disabled TUI parent executable to be hidden")
+	}
+}
+
+func TestTUIReadKeysArrowAndEscapeSequencesDoNotQuit(t *testing.T) {
+	stops := 0
+	var output bytes.Buffer
+	recorder := newTUI(&output, func() { stops++ }, false, true)
+	recorder.events = []Event{
+		{Kind: EventStart, Time: time.Unix(1, 0), PID: 1, Command: "first"},
+		{Kind: EventStart, Time: time.Unix(2, 0), PID: 2, Command: "second"},
+		{Kind: EventStart, Time: time.Unix(3, 0), PID: 3, Command: "third"},
+	}
+
+	// Up arrow twice, Right/Left/PageUp/modified CSI, SS3 Up, Down arrow once -> scroll should be 2, stops == 0
+	recorder.readKeys(strings.NewReader("\x1b[A\x1b[A\x1b[C\x1b[D\x1b[5~\x1b[1;5A\x1bOA\x1b[B"))
+	if stops != 0 {
+		t.Fatalf("expected CSI/SS3 arrow and escape sequences not to quit, received stops=%d", stops)
+	}
+	if recorder.scroll != 1 {
+		t.Fatalf("expected scroll=1 after Up, Up, SS3-Up (clamped at 2), Down, received scroll=%d", recorder.scroll)
+	}
+
+	// Arrow keys during search should not quit or pollute searchDraft
+	recorder.searching = true
+	recorder.searchDraft = "abc"
+	recorder.readKeys(strings.NewReader("\x1b[A\x1b[B"))
+	if stops != 0 || !recorder.searching || recorder.searchDraft != "abc" {
+		t.Fatalf("expected arrow keys during search to be ignored, received stops=%d searching=%t draft=%q", stops, recorder.searching, recorder.searchDraft)
+	}
+	recorder.searching = false
+
+	// Bare q quits
+	recorder.readKeys(strings.NewReader("q"))
+	if stops != 1 || recorder.status != "stopping" {
+		t.Fatalf("expected bare q to quit, received stops=%d status=%q", stops, recorder.status)
+	}
+
+	// Bare Esc quits
+	escStops := 0
+	escRecorder := newTUI(&bytes.Buffer{}, func() { escStops++ }, false, true)
+	escRecorder.readKeys(strings.NewReader("\x1b"))
+	if escStops != 1 || escRecorder.status != "stopping" {
+		t.Fatalf("expected bare Esc to quit, received stops=%d status=%q", escStops, escRecorder.status)
+	}
+}
+
+type errReader struct {
+	err error
+}
+
+func (r errReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestTUIReadCommandsIgnoresErrorAfterClose(t *testing.T) {
+	var output bytes.Buffer
+	recorder := NewTUI(&output)
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("close tui: %v", err)
+	}
+	before := output.Len()
+	recorder.readCommands(errReader{err: bytes.ErrTooLarge})
+	if output.Len() != before {
+		t.Fatalf("expected closed tui not to write on command input error, wrote %d bytes", output.Len()-before)
 	}
 }

@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	tuiVisibleEvents = 18
-	tuiEventLimit    = 2048
+	tuiVisibleEvents  = 18
+	tuiEventLimit     = 2048
+	tuiParentExeWidth = 16
 )
 
 type tuiColumnMode int
@@ -37,41 +38,42 @@ const (
 )
 
 type TUI struct {
-	writer      io.Writer
-	events      []Event
-	mutex       sync.Mutex
-	paused      bool
-	scroll      int
-	search      string
-	detail      bool
-	help        bool
-	gapCount    int
-	backend     string
-	status      string
-	interactive bool
-	entered     bool
-	closed      bool
-	input       *os.File
-	output      *os.File
-	state       *term.State
-	resizeDone  chan struct{}
-	width       int
-	height      int
-	columns     tuiColumnMode
-	sortMode    tuiSortMode
-	searching   bool
-	searchDraft string
-	stop        func()
+	writer        io.Writer
+	events        []Event
+	mutex         sync.Mutex
+	paused        bool
+	scroll        int
+	search        string
+	detail        bool
+	help          bool
+	backend       string
+	status        string
+	interactive   bool
+	entered       bool
+	closed        bool
+	input         *os.File
+	output        *os.File
+	state         *term.State
+	resizeDone    chan struct{}
+	width         int
+	height        int
+	columns       tuiColumnMode
+	sortMode      tuiSortMode
+	showParentExe bool
+	showPPID      bool
+	searching     bool
+	searchDraft   string
+	stop          func()
 }
 
 func NewTUI(writer io.Writer) *TUI {
-	return newTUI(writer, nil)
+	return newTUI(writer, nil, false, true)
 }
 
-func newTUI(writer io.Writer, stop func()) *TUI {
+func newTUI(writer io.Writer, stop func(), showPPID bool, showParentExe bool) *TUI {
 	recorder := &TUI{
 		writer: writer, events: []Event{}, input: os.Stdin,
-		resizeDone: make(chan struct{}), width: 120, height: 32, stop: stop,
+		resizeDone: make(chan struct{}), width: 120, height: 32, stop: stop, showPPID: showPPID, showParentExe: showParentExe,
 	}
 	output, outputIsFile := writer.(*os.File)
 	if outputIsFile && term.IsTerminal(int(output.Fd())) {
@@ -103,9 +105,6 @@ func (recorder *TUI) Write(event Event) error {
 	}
 	if event.Backend != "" {
 		recorder.backend = event.Backend
-	}
-	if event.Kind == EventGap {
-		recorder.gapCount++
 	}
 	recorder.events = append(recorder.events, event)
 	if len(recorder.events) > tuiEventLimit {
@@ -149,14 +148,80 @@ func (recorder *TUI) readKeys(reader io.Reader) {
 			recorder.recordInputError(err)
 			return
 		}
+		if key == 0x1b && input.Buffered() > 0 {
+			if next, peekErr := input.Peek(1); peekErr == nil && (next[0] == '[' || next[0] == 'O') {
+				seq, seqErr := readEscapeSequence(input)
+				if seqErr != nil {
+					recorder.recordInputError(seqErr)
+					return
+				}
+				recorder.handleEscapeSequence(seq)
+				continue
+			}
+		}
 		recorder.handleKey(key)
 	}
+}
+
+func readEscapeSequence(input *bufio.Reader) (string, error) {
+	prefix, err := input.ReadByte()
+	if err != nil {
+		return "", err
+	}
+	if prefix == 'O' {
+		final, err := input.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		return string([]byte{'O', final}), nil
+	}
+	sequence := []byte{prefix}
+	for len(sequence) < 32 {
+		b, err := input.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		sequence = append(sequence, b)
+		if b >= 0x40 && b <= 0x7e {
+			break
+		}
+		if b < 0x20 || b > 0x3f {
+			break
+		}
+	}
+	return string(sequence), nil
+}
+
+func (recorder *TUI) handleEscapeSequence(sequence string) {
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	if recorder.closed || recorder.searching {
+		return
+	}
+	switch sequence {
+	case "[A", "OA":
+		recorder.moveOlder()
+	case "[B", "OB":
+		recorder.moveNewer()
+	default:
+		return
+	}
+	_ = recorder.writeFrameLocked()
 }
 
 func (recorder *TUI) handleKey(key rune) {
 	recorder.mutex.Lock()
 	defer recorder.mutex.Unlock()
 	if recorder.closed {
+		return
+	}
+	if key == 0x1b && recorder.searching {
+		recorder.handleSearchKey(key)
+		_ = recorder.writeFrameLocked()
+		return
+	}
+	if key == 0x1b || key == 'q' || key == 0x03 || key == 0x04 {
+		recorder.requestStop()
 		return
 	}
 	if recorder.searching {
@@ -188,12 +253,6 @@ func (recorder *TUI) handleKey(key rune) {
 			recorder.sortMode = (recorder.sortMode + 1) % 4
 			recorder.scroll = 0
 			recorder.status = ""
-		case 0x03, 0x04:
-			recorder.status = "stopping"
-			if recorder.stop != nil {
-				recorder.stop()
-				recorder.stop = nil
-			}
 		}
 	}
 	_ = recorder.writeFrameLocked()
@@ -273,8 +332,10 @@ func (recorder *TUI) readCommands(reader io.Reader) {
 	}
 	if err := scanner.Err(); err != nil {
 		recorder.mutex.Lock()
-		recorder.status = fmt.Sprintf("input error: %v", err)
-		_ = recorder.writeFrameLocked()
+		if !recorder.closed {
+			recorder.status = fmt.Sprintf("input error: %v", err)
+			_ = recorder.writeFrameLocked()
+		}
 		recorder.mutex.Unlock()
 	}
 }
@@ -286,6 +347,10 @@ func (recorder *TUI) handleCommand(command string) {
 		return
 	}
 	trimmed := strings.TrimSpace(command)
+	if trimmed == "q" || trimmed == "quit" {
+		recorder.requestStop()
+		return
+	}
 	switch {
 	case trimmed == "p":
 		recorder.togglePause()
@@ -315,6 +380,14 @@ func (recorder *TUI) handleCommand(command string) {
 		recorder.status = fmt.Sprintf("unknown command %q; enter ? for help", trimmed)
 	}
 	_ = recorder.writeFrameLocked()
+}
+
+func (recorder *TUI) requestStop() {
+	recorder.status = "stopping"
+	if recorder.stop != nil {
+		recorder.stop()
+		recorder.stop = nil
+	}
 }
 
 func (recorder *TUI) togglePause() {
@@ -356,7 +429,6 @@ func (recorder *TUI) renderLocked() string {
 		recorder.entered = true
 	}
 	builder.WriteString("\033[H\033[2J")
-	builder.WriteString("bottom - live process activity\n")
 	builder.WriteString(truncate(recorder.statusLine(), recorder.width))
 	builder.WriteByte('\n')
 	builder.WriteString(truncate(recorder.columnHeader(), recorder.width))
@@ -370,14 +442,14 @@ func (recorder *TUI) renderLocked() string {
 	}
 	if recorder.detail && selected != nil {
 		builder.WriteString("\nSelected event\n")
-		builder.WriteString(tuiEventDetail(*selected))
+		builder.WriteString(tuiEventDetail(*selected, recorder.showPPID, recorder.showParentExe))
 		builder.WriteByte('\n')
 	}
 	if recorder.help {
-		builder.WriteString("\nKeys: p pause, k/j move, / search, x clear search, d details, c columns, s sort, ? help\n")
-		builder.WriteString("Search: Return apply, Escape cancel, Backspace delete, Ctrl-U clear; Ctrl-C/D stop Bottom\n")
+		builder.WriteString("\nKeys: p pause, k/j move, / search, x clear search, d details, c columns, s sort, ? help, Esc/q quit\n")
+		builder.WriteString("Search: Return apply, Escape cancel, Backspace delete, Ctrl-U clear; q/Ctrl-C/Ctrl-D quit\n")
 	} else {
-		builder.WriteString("\np pause  k/j navigate  / search  d details  ? help\n")
+		builder.WriteString("\np pause  k/j navigate  / search  d details  ? help  Esc/q quit\n")
 	}
 	if recorder.status != "" {
 		builder.WriteString(sanitizeTerminalText(recorder.status))
@@ -387,9 +459,9 @@ func (recorder *TUI) renderLocked() string {
 }
 
 func (recorder *TUI) statusLine() string {
-	parts := []string{"LIVE"}
+	parts := []string{}
 	if recorder.paused {
-		parts[0] = "PAUSED"
+		parts = append(parts, "PAUSED")
 	}
 	if recorder.backend == "" {
 		parts = append(parts, "waiting for events")
@@ -397,9 +469,6 @@ func (recorder *TUI) statusLine() string {
 		parts = append(parts, sanitizeTerminalText(recorder.backend))
 	}
 	parts = append(parts, pluralCount(len(recorder.events), "event"))
-	if recorder.gapCount > 0 {
-		parts = append(parts, pluralCount(recorder.gapCount, "capture gap"))
-	}
 	if recorder.searching {
 		parts = append(parts, "search: "+sanitizeTerminalText(recorder.searchDraft)+"_")
 	} else if recorder.search != "" {
@@ -505,10 +574,17 @@ func (recorder *TUI) displayColumnName() string {
 }
 
 func (recorder *TUI) effectiveColumns() tuiColumnMode {
-	if recorder.columns == tuiColumnsContext && recorder.width < 80 {
+	extraWidth := 0
+	if recorder.showPPID {
+		extraWidth += 9
+	}
+	if recorder.showParentExe {
+		extraWidth += tuiParentExeWidth + 1
+	}
+	if recorder.columns == tuiColumnsContext && recorder.width < 63+extraWidth {
 		return tuiColumnsCommand
 	}
-	if recorder.columns == tuiColumnsExecutable && recorder.width < 100 {
+	if recorder.columns == tuiColumnsExecutable && recorder.width < 83+extraWidth {
 		return tuiColumnsCommand
 	}
 	return recorder.columns
@@ -528,35 +604,58 @@ func (recorder *TUI) sortName() string {
 }
 
 func (recorder *TUI) columnHeader() string {
+	header := fmt.Sprintf("%-15s %-6s %-8s", "time", "kind", "pid")
+	if recorder.showPPID {
+		header += fmt.Sprintf(" %-8s", "ppid")
+	}
+	if recorder.showParentExe {
+		header += fmt.Sprintf(" %-*s", tuiParentExeWidth, "parent")
+	}
 	switch recorder.effectiveColumns() {
 	case tuiColumnsContext:
-		return "time            kind   pid      ppid     context              command"
+		return header + fmt.Sprintf(" %-20s %s", "context", "command")
 	case tuiColumnsExecutable:
-		return "time            kind   pid      user        executable                    command"
+		return header + fmt.Sprintf(" %-11s %-28s %s", "user", "executable", "command")
 	default:
-		return "time            kind   pid      user        command"
+		if recorder.showParentExe {
+			return header + " command"
+		}
+		return header + fmt.Sprintf(" %-11s %s", "user", "command")
 	}
 }
 
 func (recorder *TUI) eventLine(event Event) string {
 	command := tuiEventCommand(event)
 	width := max(20, recorder.width)
+	line := fmt.Sprintf("%-15s %-6s %-8d", event.Time.Format("15:04:05.000"), event.Kind, event.PID)
+	fixed := 15 + 1 + 6 + 1 + 8
+	if recorder.showPPID {
+		line += fmt.Sprintf(" %-8d", event.ParentPID)
+		fixed += 1 + 8
+	}
+	if recorder.showParentExe {
+		line += fmt.Sprintf(" %-*s", tuiParentExeWidth, truncate(sanitizeTerminalText(parentExecutableName(event)), tuiParentExeWidth))
+		fixed += 1 + tuiParentExeWidth
+	}
 	switch recorder.effectiveColumns() {
 	case tuiColumnsContext:
 		context := valueOrDash(event.Cwd)
-		fixed := 15 + 1 + 6 + 1 + 8 + 1 + 8 + 1 + 20 + 1
-		return fmt.Sprintf("%-15s %-6s %-8d %-8d %-20s %s", event.Time.Format("15:04:05.000"), event.Kind, event.PID, event.ParentPID, truncate(sanitizeTerminalText(context), 20), truncate(command, max(10, width-fixed)))
+		line += fmt.Sprintf(" %-20s", truncate(sanitizeTerminalText(context), 20))
+		fixed += 1 + 20
 	case tuiColumnsExecutable:
-		fixed := 15 + 1 + 6 + 1 + 8 + 1 + 11 + 1 + 28 + 1
-		return fmt.Sprintf("%-15s %-6s %-8d %-11s %-28s %s", event.Time.Format("15:04:05.000"), event.Kind, event.PID, truncate(sanitizeTerminalText(valueOrDash(event.User)), 11), truncate(sanitizeTerminalText(valueOrDash(event.Exe)), 28), truncate(command, max(10, width-fixed)))
+		line += fmt.Sprintf(" %-11s %-28s", truncate(sanitizeTerminalText(valueOrDash(event.User)), 11), truncate(sanitizeTerminalText(valueOrDash(event.Exe)), 28))
+		fixed += 1 + 11 + 1 + 28
 	default:
-		fixed := 15 + 1 + 6 + 1 + 8 + 1 + 11 + 1
-		return fmt.Sprintf("%-15s %-6s %-8d %-11s %s", event.Time.Format("15:04:05.000"), event.Kind, event.PID, truncate(sanitizeTerminalText(valueOrDash(event.User)), 11), truncate(command, max(10, width-fixed)))
+		if !recorder.showParentExe {
+			line += fmt.Sprintf(" %-11s", truncate(sanitizeTerminalText(valueOrDash(event.User)), 11))
+			fixed += 1 + 11
+		}
 	}
+	return line + " " + truncate(command, max(1, width-fixed-1))
 }
 
 func tuiEventLine(event Event) string {
-	recorder := &TUI{width: 120, columns: tuiColumnsCommand}
+	recorder := &TUI{width: 120, columns: tuiColumnsCommand, showParentExe: true}
 	return recorder.eventLine(event)
 }
 
@@ -569,8 +668,15 @@ func tuiEventCommand(event Event) string {
 	return command
 }
 
-func tuiEventDetail(event Event) string {
-	return fmt.Sprintf("process=%s parent=%d exe=%q cwd=%q duration=%s backend=%s", sanitizeTerminalText(valueOrDash(event.ProcessID)), event.ParentPID, sanitizeTerminalText(event.Exe), sanitizeTerminalText(event.Cwd), time.Duration(event.DurationMillis)*time.Millisecond, sanitizeTerminalText(valueOrDash(event.Backend)))
+func tuiEventDetail(event Event, showPPID bool, showParentExe bool) string {
+	detail := fmt.Sprintf("process=%s", sanitizeTerminalText(valueOrDash(event.ProcessID)))
+	if showPPID {
+		detail += fmt.Sprintf(" parent=%d", event.ParentPID)
+	}
+	if showParentExe {
+		detail += fmt.Sprintf(" parent_exe=%q", sanitizeTerminalText(parentExecutableName(event)))
+	}
+	return detail + fmt.Sprintf(" exe=%q cwd=%q duration=%s backend=%s", sanitizeTerminalText(event.Exe), sanitizeTerminalText(event.Cwd), time.Duration(event.DurationMillis)*time.Millisecond, sanitizeTerminalText(valueOrDash(event.Backend)))
 }
 
 func valueOrDash(value string) string {
