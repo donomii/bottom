@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"os"
@@ -11,11 +12,11 @@ import (
 )
 
 func TestParseTraceConfigRequiresExactCommandBoundary(t *testing.T) {
-	config, err := parseTraceConfig([]string{"-poll", "5ms", "-ppid", "-tail", "1s", "--", "go", "test", "./..."})
+	config, err := parseTraceConfig([]string{"-parent-exe", "-poll", "5ms", "-ppid", "-tail", "1s", "--", "go", "test", "./..."})
 	if err != nil {
 		t.Fatalf("parse trace config: %v", err)
 	}
-	if config.PollInterval != 5*time.Millisecond || !config.ShowPPID || config.Tail != time.Second || strings.Join(config.Command, " ") != "go test ./..." {
+	if config.PollInterval != 5*time.Millisecond || !config.ShowParentExe || !config.ShowPPID || config.Tail != time.Second || strings.Join(config.Command, " ") != "go test ./..." {
 		t.Fatalf("expected parsed trace settings and command, received %#v", config)
 	}
 	if _, err := parseTraceConfig([]string{"go", "test"}); err == nil {
@@ -76,5 +77,35 @@ func TestReapTraceRootWaitsAfterLogFailure(t *testing.T) {
 func TestTraceNaturalChild(t *testing.T) {
 	if os.Getenv("BOTTOM_TRACE_NATURAL_CHILD") == "1" {
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRunTraceCancellationDoesNotHang(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("find test executable: %v", err)
+	}
+	t.Setenv("BOTTOM_TRACE_SLEEP_CHILD", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err = runTrace(ctx, TraceConfig{
+		Command:      []string{executable, "-test.run=^TestTraceSleepChild$"},
+		PollInterval: 20 * time.Millisecond,
+		Tail:         time.Second,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected clean cancellation return, received %v", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected runTrace cancellation to return promptly, took %s", elapsed)
+	}
+}
+
+func TestTraceSleepChild(t *testing.T) {
+	if os.Getenv("BOTTOM_TRACE_SLEEP_CHILD") == "1" {
+		time.Sleep(30 * time.Second)
 	}
 }
