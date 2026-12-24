@@ -188,3 +188,67 @@ func TestTUIParentExecutableIsShownByDefaultAndCanBeDisabled(t *testing.T) {
 		t.Fatalf("expected disabled TUI parent executable to be hidden")
 	}
 }
+
+func TestTUIReadKeysArrowAndEscapeSequencesDoNotQuit(t *testing.T) {
+	stops := 0
+	var output bytes.Buffer
+	recorder := newTUI(&output, func() { stops++ }, false, true)
+	recorder.events = []Event{
+		{Kind: EventStart, Time: time.Unix(1, 0), PID: 1, Command: "first"},
+		{Kind: EventStart, Time: time.Unix(2, 0), PID: 2, Command: "second"},
+		{Kind: EventStart, Time: time.Unix(3, 0), PID: 3, Command: "third"},
+	}
+
+	// Up arrow twice, Right/Left/PageUp/modified CSI, SS3 Up, Down arrow once -> scroll should be 2, stops == 0
+	recorder.readKeys(strings.NewReader("\x1b[A\x1b[A\x1b[C\x1b[D\x1b[5~\x1b[1;5A\x1bOA\x1b[B"))
+	if stops != 0 {
+		t.Fatalf("expected CSI/SS3 arrow and escape sequences not to quit, received stops=%d", stops)
+	}
+	if recorder.scroll != 1 {
+		t.Fatalf("expected scroll=1 after Up, Up, SS3-Up (clamped at 2), Down, received scroll=%d", recorder.scroll)
+	}
+
+	// Arrow keys during search should not quit or pollute searchDraft
+	recorder.searching = true
+	recorder.searchDraft = "abc"
+	recorder.readKeys(strings.NewReader("\x1b[A\x1b[B"))
+	if stops != 0 || !recorder.searching || recorder.searchDraft != "abc" {
+		t.Fatalf("expected arrow keys during search to be ignored, received stops=%d searching=%t draft=%q", stops, recorder.searching, recorder.searchDraft)
+	}
+	recorder.searching = false
+
+	// Bare q quits
+	recorder.readKeys(strings.NewReader("q"))
+	if stops != 1 || recorder.status != "stopping" {
+		t.Fatalf("expected bare q to quit, received stops=%d status=%q", stops, recorder.status)
+	}
+
+	// Bare Esc quits
+	escStops := 0
+	escRecorder := newTUI(&bytes.Buffer{}, func() { escStops++ }, false, true)
+	escRecorder.readKeys(strings.NewReader("\x1b"))
+	if escStops != 1 || escRecorder.status != "stopping" {
+		t.Fatalf("expected bare Esc to quit, received stops=%d status=%q", escStops, escRecorder.status)
+	}
+}
+
+type errReader struct {
+	err error
+}
+
+func (r errReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestTUIReadCommandsIgnoresErrorAfterClose(t *testing.T) {
+	var output bytes.Buffer
+	recorder := NewTUI(&output)
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("close tui: %v", err)
+	}
+	before := output.Len()
+	recorder.readCommands(errReader{err: bytes.ErrTooLarge})
+	if output.Len() != before {
+		t.Fatalf("expected closed tui not to write on command input error, wrote %d bytes", output.Len()-before)
+	}
+}
